@@ -1,5 +1,7 @@
 # JobForge — Distributed Job Scheduler & Task Queue Engine
 
+[![CI](https://github.com/loki376-web/jobforge/actions/workflows/ci.yml/badge.svg)](https://github.com/loki376-web/jobforge/actions/workflows/ci.yml)
+
 A fault-tolerant, horizontally scalable background job scheduler and task queue engine built with **Java 21**, **Spring Boot 3.4**, **PostgreSQL 16**, and **Redis 7** (comparable in spirit to Sidekiq, Quartz, or BullMQ).
 
 Multiple competing worker nodes safely poll, claim, and execute immediate, delayed, and recurring cron jobs with **zero duplicate execution**, **ownership-fenced state transitions**, **exponential backoff with jitter**, **Dead Letter Queue (DLQ) recovery**, and **visibility timeout crash recovery**.
@@ -331,6 +333,32 @@ curl -s -X PATCH "http://localhost:8081/api/v1/schedules/<SCHEDULE_ID>/toggle" |
 curl -s http://localhost:8081/api/v1/metrics/queues | jq
 curl -s http://localhost:8081/api/v1/metrics/workers | jq
 ```
+
+---
+
+## Performance & Load Benchmarks
+
+A [k6](https://k6.io/) load-testing suite and post-run integrity checker live under [`benchmarks/`](benchmarks/README.md) to benchmark API enqueue throughput, latency percentiles, and exact-once processing across scaled worker replicas.
+
+### Run Against 3 Scaled Workers
+
+```bash
+# 1. Start 3 competing worker nodes
+docker compose up --build -d --scale app=3
+
+# 2. Run the k6 ramp-up load test (20 VUs, 30s sustained, EMAIL_DISPATCH delayMs=10)
+k6 run benchmarks/load-test.js
+
+# 3. Verify COMPLETED == jobs_enqueued_counter and ZERO duplicate execution logs
+./benchmarks/verify-integrity.sh <JOBS_ENQUEUED_COUNT>
+```
+
+### Benchmark Results Template
+
+| Cluster Config | Load Profile | Jobs Enqueued | Throughput (jobs/sec) | Enqueue p95 Latency | Enqueue p99 Latency | Error Rate | Lost / Duplicate Jobs |
+|---|---|---|---|---|---|---|---|
+| 1 node (`app=1`, 4 threads) | 20 VUs × 30s | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| 3 nodes (`app=3`, 12 threads) | 20 VUs × 30s | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
 
 ---
 
