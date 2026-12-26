@@ -31,6 +31,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
 
+    private static final Duration TIMING_TOLERANCE = Duration.ofMillis(250);
+
     @Autowired
     private JobExecutionPersistenceService persistenceService;
 
@@ -60,29 +62,39 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
         );
         ResponseEntity<JobResponse> createResp = restTemplate.postForEntity("/api/v1/jobs", request, JobResponse.class);
         assertThat(createResp.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(createResp.getBody()).isNotNull();
         UUID jobId = createResp.getBody().id();
 
-        // Attempt 1 (attempt_count = 0): fails -> PENDING, attempt_count = 1, delay >= 2^0 * 1s = 1s
+        // Attempt 1 (attempt_count = 0): fails -> PENDING, attempt_count = 1, backoff = 2^0 * 1s = 1s
         Instant beforeAttempt1 = Instant.now();
         runOneAttempt("webhooks", "worker-dlq-test");
-        Job afterAttempt1 = jobRepository.findById(jobId).orElseThrow();
-        assertThat(afterAttempt1.getStatus()).isEqualTo(JobStatus.PENDING);
-        assertThat(afterAttempt1.getAttemptCount()).isEqualTo(1);
-        assertThat(afterAttempt1.getLastError()).contains("attempt_count=0 < failUntilAttempt=3");
-        Duration delay1 = Duration.between(beforeAttempt1, afterAttempt1.getScheduledAt());
-        assertThat(delay1).isGreaterThanOrEqualTo(Duration.ofMillis(900));
+        Instant afterAttempt1 = Instant.now();
 
-        // Attempt 2 (attempt_count = 1): fails -> PENDING, attempt_count = 2, delay >= 2^1 * 1s = 2s
+        Job afterAttempt1Job = jobRepository.findById(jobId).orElseThrow();
+        assertThat(afterAttempt1Job.getStatus()).isEqualTo(JobStatus.PENDING);
+        assertThat(afterAttempt1Job.getAttemptCount()).isEqualTo(1);
+        assertThat(afterAttempt1Job.getLastError()).contains("attempt_count=0 < failUntilAttempt=3");
+        assertThat(afterAttempt1Job.getScheduledAt())
+                .isBetween(
+                        beforeAttempt1.plusSeconds(1).minus(TIMING_TOLERANCE),
+                        afterAttempt1.plusSeconds(1).plus(TIMING_TOLERANCE)
+                );
+
+        // Attempt 2 (attempt_count = 1): fails -> PENDING, attempt_count = 2, backoff = 2^1 * 1s = 2s
         makeJobDueNow(jobId);
         Instant beforeAttempt2 = Instant.now();
         runOneAttempt("webhooks", "worker-dlq-test");
-        Job afterAttempt2 = jobRepository.findById(jobId).orElseThrow();
-        assertThat(afterAttempt2.getStatus()).isEqualTo(JobStatus.PENDING);
-        assertThat(afterAttempt2.getAttemptCount()).isEqualTo(2);
-        assertThat(afterAttempt2.getLastError()).contains("attempt_count=1 < failUntilAttempt=3");
-        Duration delay2 = Duration.between(beforeAttempt2, afterAttempt2.getScheduledAt());
-        assertThat(delay2).isGreaterThanOrEqualTo(Duration.ofMillis(1900));
-        assertThat(delay2).isGreaterThan(delay1);
+        Instant afterAttempt2 = Instant.now();
+
+        Job afterAttempt2Job = jobRepository.findById(jobId).orElseThrow();
+        assertThat(afterAttempt2Job.getStatus()).isEqualTo(JobStatus.PENDING);
+        assertThat(afterAttempt2Job.getAttemptCount()).isEqualTo(2);
+        assertThat(afterAttempt2Job.getLastError()).contains("attempt_count=1 < failUntilAttempt=3");
+        assertThat(afterAttempt2Job.getScheduledAt())
+                .isBetween(
+                        beforeAttempt2.plusSeconds(2).minus(TIMING_TOLERANCE),
+                        afterAttempt2.plusSeconds(2).plus(TIMING_TOLERANCE)
+                );
 
         // Attempt 3 (attempt_count = 2 == maxRetries): fails -> DEAD (DLQ)
         makeJobDueNow(jobId);
@@ -101,14 +113,13 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
                 new ParameterizedTypeReference<>() {}
         );
         assertThat(dlqResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(dlqResp.getBody()).isNotNull();
         assertThat(dlqResp.getBody().content())
                 .extracting(JobResponse::id)
                 .containsExactly(jobId);
 
         // Confirm all 3 FAILED execution logs are recorded
-        JobDetailResponse detailBeforeRetry = restTemplate.getForObject(
-                "/api/v1/jobs/" + jobId, JobDetailResponse.class
-        );
+        JobDetailResponse detailBeforeRetry = fetchJobDetail(jobId);
         assertThat(detailBeforeRetry.executionLogs()).hasSize(3);
         assertThat(detailBeforeRetry.executionLogs())
                 .extracting(JobExecutionLogResponse::attemptNumber)
@@ -124,8 +135,13 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
                 JobResponse.class
         );
         assertThat(retryResp.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(retryResp.getBody()).isNotNull();
         assertThat(retryResp.getBody().status()).isEqualTo(JobStatus.PENDING);
         assertThat(retryResp.getBody().attemptCount()).isZero();
+        assertThat(retryResp.getBody().startedAt()).isNull();
+        assertThat(retryResp.getBody().completedAt()).isNull();
+        assertThat(retryResp.getBody().lockedBy()).isNull();
+        assertThat(retryResp.getBody().visibilityTimeoutAt()).isNull();
         assertThat(retryResp.getBody().lastError()).isNull();
 
         // Simulate downstream webhook recovering before executing the retried job
@@ -135,9 +151,7 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
         );
         runOneAttempt("webhooks", "worker-dlq-recovery");
 
-        JobDetailResponse detailAfterRecovery = restTemplate.getForObject(
-                "/api/v1/jobs/" + jobId, JobDetailResponse.class
-        );
+        JobDetailResponse detailAfterRecovery = fetchJobDetail(jobId);
         assertThat(detailAfterRecovery.status()).isEqualTo(JobStatus.COMPLETED);
         assertThat(detailAfterRecovery.executionLogs())
                 .extracting(JobExecutionLogResponse::status)
@@ -147,6 +161,18 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
                         JobExecutionStatus.FAILED,
                         JobExecutionStatus.SUCCESS
                 );
+        assertThat(detailAfterRecovery.executionLogs())
+                .extracting(JobExecutionLogResponse::attemptNumber)
+                .containsExactly(1, 2, 3, 1);
+    }
+
+    private JobDetailResponse fetchJobDetail(UUID jobId) {
+        ResponseEntity<JobDetailResponse> response = restTemplate.getForEntity(
+                "/api/v1/jobs/" + jobId, JobDetailResponse.class
+        );
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).isNotNull();
+        return response.getBody();
     }
 
     private void runOneAttempt(String queueName, String workerId) {
@@ -157,9 +183,13 @@ class RetryAndDlqIntegrationTest extends AbstractIntegrationTest {
         JobExecutionContext.setCurrentAttempt(job.getAttemptCount());
         try {
             handler.execute(job.getPayload());
-            persistenceService.recordSuccess(job, workerId, job.getAttemptCount(), 5L);
+            boolean recorded = persistenceService.recordSuccess(job, workerId, job.getAttemptCount(), 5L);
+            assertThat(recorded).isTrue();
         } catch (Exception ex) {
-            persistenceService.recordFailure(job, workerId, job.getAttemptCount(), 5L, ex.getMessage(), true);
+            boolean recorded = persistenceService.recordFailure(
+                    job, workerId, job.getAttemptCount(), 5L, ex.getMessage(), true
+            );
+            assertThat(recorded).isTrue();
         } finally {
             JobExecutionContext.clear();
         }

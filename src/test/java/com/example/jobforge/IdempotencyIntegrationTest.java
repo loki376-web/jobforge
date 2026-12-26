@@ -46,6 +46,7 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
         CountDownLatch ready = new CountDownLatch(requestCount);
         CountDownLatch start = new CountDownLatch(1);
         List<Future<ResponseEntity<JobResponse>>> futures = new ArrayList<>();
+        UUID firstJobId;
 
         ExecutorService pool = Executors.newFixedThreadPool(requestCount);
         try {
@@ -62,7 +63,10 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
 
             List<ResponseEntity<JobResponse>> responses = new ArrayList<>();
             for (Future<ResponseEntity<JobResponse>> future : futures) {
-                responses.add(future.get(15, TimeUnit.SECONDS));
+                ResponseEntity<JobResponse> response = future.get(15, TimeUnit.SECONDS);
+                assertThat(response.getStatusCode()).isIn(HttpStatus.CREATED, HttpStatus.OK);
+                assertThat(response.getBody()).isNotNull();
+                responses.add(response);
             }
 
             long createdCount = responses.stream()
@@ -78,6 +82,7 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
             assertThat(createdCount).isEqualTo(1);
             assertThat(okCount).isEqualTo(requestCount - 1);
             assertThat(returnedIds).hasSize(1);
+            firstJobId = returnedIds.iterator().next();
             assertThat(jobRepository.count()).isEqualTo(1);
         } finally {
             pool.shutdownNow();
@@ -97,6 +102,8 @@ class IdempotencyIntegrationTest extends AbstractIntegrationTest {
                 "/api/v1/jobs", otherQueueRequest, JobResponse.class
         );
         assertThat(otherQueueResp.getStatusCode()).isEqualTo(HttpStatus.CREATED);
+        assertThat(otherQueueResp.getBody()).isNotNull();
+        assertThat(otherQueueResp.getBody().id()).isNotEqualTo(firstJobId);
         assertThat(jobRepository.count()).isEqualTo(2);
     }
 }

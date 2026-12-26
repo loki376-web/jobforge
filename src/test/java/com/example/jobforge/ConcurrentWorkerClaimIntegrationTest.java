@@ -19,6 +19,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
@@ -26,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -54,10 +56,6 @@ class ConcurrentWorkerClaimIntegrationTest extends AbstractIntegrationTest {
         final int totalJobs = 50;
         final int workerCount = 10;
 
-        // Verify Redis Testcontainer is wired and reachable alongside PostgreSQL.
-        redisTemplate.opsForValue().set("jobforge:test:ping", "ok");
-        assertThat(redisTemplate.opsForValue().get("jobforge:test:ping")).isEqualTo("ok");
-
         for (int i = 0; i < totalJobs; i++) {
             ObjectNode payload = objectMapper.createObjectNode()
                     .put("to", "user-" + i + "@example.com")
@@ -80,50 +78,53 @@ class ConcurrentWorkerClaimIntegrationTest extends AbstractIntegrationTest {
         AtomicInteger totalClaims = new AtomicInteger(0);
         CountDownLatch ready = new CountDownLatch(workerCount);
         CountDownLatch start = new CountDownLatch(1);
-        CountDownLatch done = new CountDownLatch(workerCount);
+        List<Future<?>> futures = new ArrayList<>(workerCount);
 
         ExecutorService pool = Executors.newFixedThreadPool(workerCount);
         try {
             for (int w = 0; w < workerCount; w++) {
                 final String workerId = "test-worker-" + w;
-                pool.submit(() -> {
+                futures.add(pool.submit(() -> {
                     ready.countDown();
                     try {
                         start.await();
-                        while (true) {
-                            List<Job> claimed = persistenceService.claimBatch("default", 5, workerId);
-                            if (claimed.isEmpty()) {
-                                break;
-                            }
-                            for (Job job : claimed) {
-                                claimCounts.computeIfAbsent(job.getId(), ignored -> new AtomicInteger(0))
-                                        .incrementAndGet();
-                                totalClaims.incrementAndGet();
-
-                                JobHandler handler = handlerRegistry.getRequired(job.getJobType());
-                                JobExecutionContext.setCurrentAttempt(job.getAttemptCount());
-                                try {
-                                    handler.execute(job.getPayload());
-                                } finally {
-                                    JobExecutionContext.clear();
-                                }
-                                boolean completed = persistenceService.recordSuccess(
-                                        job, workerId, job.getAttemptCount(), 1L
-                                );
-                                assertThat(completed).isTrue();
-                            }
-                        }
                     } catch (InterruptedException ex) {
                         Thread.currentThread().interrupt();
-                    } finally {
-                        done.countDown();
+                        throw new RuntimeException(ex);
                     }
-                });
+                    while (true) {
+                        List<Job> claimed = persistenceService.claimBatch("default", 5, workerId);
+                        if (claimed.isEmpty()) {
+                            break;
+                        }
+                        for (Job job : claimed) {
+                            claimCounts.computeIfAbsent(job.getId(), ignored -> new AtomicInteger(0))
+                                    .incrementAndGet();
+                            totalClaims.incrementAndGet();
+
+                            JobHandler handler = handlerRegistry.getRequired(job.getJobType());
+                            JobExecutionContext.setCurrentAttempt(job.getAttemptCount());
+                            try {
+                                handler.execute(job.getPayload());
+                            } finally {
+                                JobExecutionContext.clear();
+                            }
+                            boolean completed = persistenceService.recordSuccess(
+                                    job, workerId, job.getAttemptCount(), 1L
+                            );
+                            assertThat(completed).isTrue();
+                        }
+                    }
+                }));
             }
 
             assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
             start.countDown();
-            assertThat(done.await(30, TimeUnit.SECONDS)).isTrue();
+
+            // Surface any worker-thread exception or assertion failure immediately.
+            for (Future<?> future : futures) {
+                future.get(30, TimeUnit.SECONDS);
+            }
         } finally {
             pool.shutdownNow();
         }

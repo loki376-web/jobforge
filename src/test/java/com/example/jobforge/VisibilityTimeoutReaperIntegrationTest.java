@@ -6,12 +6,15 @@ import com.example.jobforge.job.JobExecutionLogResponse;
 import com.example.jobforge.job.JobExecutionStatus;
 import com.example.jobforge.job.JobRepository;
 import com.example.jobforge.job.JobStatus;
+import com.example.jobforge.worker.JobExecutionContext;
 import com.example.jobforge.worker.JobExecutionPersistenceService;
 import com.example.jobforge.worker.JobHandler;
 import com.example.jobforge.worker.JobHandlerRegistry;
 import com.example.jobforge.worker.VisibilityTimeoutReaper;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 
 import java.util.List;
 import java.util.UUID;
@@ -69,6 +72,7 @@ class VisibilityTimeoutReaperIntegrationTest extends AbstractIntegrationTest {
         assertThat(reapedJob.getAttemptCount()).isEqualTo(1);
         assertThat(reapedJob.getLockedBy()).isNull();
         assertThat(reapedJob.getVisibilityTimeoutAt()).isNull();
+        assertThat(reapedJob.getLastError()).contains("crashed-worker-1");
 
         Job untouchedJob = jobRepository.findById(activeJobId).orElseThrow();
         assertThat(untouchedJob.getStatus()).isEqualTo(JobStatus.RUNNING);
@@ -80,15 +84,24 @@ class VisibilityTimeoutReaperIntegrationTest extends AbstractIntegrationTest {
 
         Job job = claimed.getFirst();
         JobHandler handler = handlerRegistry.getRequired(job.getJobType());
-        handler.execute(job.getPayload());
+        JobExecutionContext.setCurrentAttempt(job.getAttemptCount());
+        try {
+            handler.execute(job.getPayload());
+        } finally {
+            JobExecutionContext.clear();
+        }
         assertThat(persistenceService.recordSuccess(job, "healthy-worker-2", job.getAttemptCount(), 3L)).isTrue();
 
-        JobDetailResponse detail = restTemplate.getForObject("/api/v1/jobs/" + expiredJobId, JobDetailResponse.class);
+        JobDetailResponse detail = fetchJobDetail(expiredJobId);
         assertThat(detail.status()).isEqualTo(JobStatus.COMPLETED);
         assertThat(detail.executionLogs())
                 .extracting(JobExecutionLogResponse::status)
                 .containsExactly(JobExecutionStatus.TIMED_OUT, JobExecutionStatus.SUCCESS);
+        assertThat(detail.executionLogs())
+                .extracting(JobExecutionLogResponse::attemptNumber)
+                .containsExactly(1, 2);
         assertThat(detail.executionLogs().getFirst().workerId()).isEqualTo("crashed-worker-1");
+        assertThat(detail.executionLogs().getFirst().durationMs()).isGreaterThan(0L);
         assertThat(detail.executionLogs().getLast().workerId()).isEqualTo("healthy-worker-2");
     }
 
@@ -110,13 +123,25 @@ class VisibilityTimeoutReaperIntegrationTest extends AbstractIntegrationTest {
         int reaped = reaper.reapExpiredJobsNow();
         assertThat(reaped).isEqualTo(1);
 
-        JobDetailResponse detail = restTemplate.getForObject("/api/v1/jobs/" + exhaustedJobId, JobDetailResponse.class);
+        JobDetailResponse detail = fetchJobDetail(exhaustedJobId);
         assertThat(detail.status()).isEqualTo(JobStatus.DEAD);
         assertThat(detail.completedAt()).isNotNull();
         assertThat(detail.lockedBy()).isNull();
+        assertThat(detail.visibilityTimeoutAt()).isNull();
         assertThat(detail.lastError()).contains("crashed-worker-2");
-        assertThat(detail.executionLogs())
-                .extracting(JobExecutionLogResponse::status)
-                .containsExactly(JobExecutionStatus.TIMED_OUT);
+        assertThat(detail.executionLogs()).hasSize(1);
+        JobExecutionLogResponse log = detail.executionLogs().getFirst();
+        assertThat(log.status()).isEqualTo(JobExecutionStatus.TIMED_OUT);
+        assertThat(log.attemptNumber()).isEqualTo(4);
+        assertThat(log.workerId()).isEqualTo("crashed-worker-2");
+    }
+
+    private JobDetailResponse fetchJobDetail(UUID jobId) {
+        ResponseEntity<JobDetailResponse> response = restTemplate.getForEntity(
+                "/api/v1/jobs/" + jobId, JobDetailResponse.class
+        );
+        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
+        assertThat(response.getBody()).isNotNull();
+        return response.getBody();
     }
 }
