@@ -2,9 +2,12 @@ import http from 'k6/http';
 import { check, sleep } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
 
-const BASE_URL = __ENV.BASE_URL || 'http://localhost:8081';
+const BASE_URL = (__ENV.BASE_URL || 'http://localhost:8081').replace(/\/+$/, '');
 const QUEUE_NAME = __ENV.QUEUE_NAME || 'benchmark';
-const DELAY_MS = Number(__ENV.DELAY_MS || 10);
+const DELAY_MS = Number(__ENV.DELAY_MS ?? 10);
+if (!Number.isFinite(DELAY_MS) || DELAY_MS < 0) {
+  throw new Error(`DELAY_MS must be a non-negative number, got: ${__ENV.DELAY_MS}`);
+}
 
 export const jobsEnqueuedCounter = new Counter('jobs_enqueued_counter');
 export const enqueueDurationTrend = new Trend('enqueue_duration_ms', true);
@@ -16,6 +19,7 @@ export const options = {
     { duration: '5s', target: 0 },   // ramp down cleanly
   ],
   thresholds: {
+    checks: ['rate>0.99'],
     http_req_failed: ['rate<0.01'],
     http_req_duration: ['p(95)<250', 'p(99)<500'],
     enqueue_duration_ms: ['p(95)<250', 'p(99)<500'],

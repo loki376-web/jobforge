@@ -30,7 +30,7 @@ Confirm all 3 worker replicas are active in Redis:
 curl -s http://localhost:8081/api/v1/metrics/workers | jq
 ```
 
-*(Optional)* Clear any old benchmark rows before measuring:
+Clear any prior `benchmark` rows before re-running (or pass a fresh `QUEUE_NAME`) so `verify-integrity.sh` matches the new run's exact count:
 
 ```bash
 docker compose exec -T postgres psql -U jobforge -d jobforge \

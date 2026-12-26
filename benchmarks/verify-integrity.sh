@@ -13,37 +13,36 @@ if [[ -z "$EXPECTED_COUNT" || ! "$EXPECTED_COUNT" =~ ^[0-9]+$ ]]; then
   exit 2
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+COMPOSE_FILE="${SCRIPT_DIR}/../docker-compose.yml"
+
 echo "Waiting for queue='${QUEUE_NAME}' to drain ${EXPECTED_COUNT} jobs via ${BASE_URL}/api/v1/metrics/queues ..."
 
 start_ts="$(date +%s)"
 while true; do
-  response="$(curl -sf "${BASE_URL}/api/v1/metrics/queues")"
-  parsed="$(
-    QUEUE_NAME="$QUEUE_NAME" python3 - "$response" <<'PY'
-import json
-import os
-import sys
+  now_ts="$(date +%s)"
+  elapsed="$((now_ts - start_ts))"
 
-queue = os.environ["QUEUE_NAME"]
-rows = json.loads(sys.argv[1])
-match = next((r for r in rows if r.get("queueName") == queue), None)
-if match is None:
-    print("0 0 0 0 0 0")
-else:
-    print(
-        match.get("pending", 0),
-        match.get("running", 0),
-        match.get("completed", 0),
-        match.get("dead", 0),
-        match.get("cancelled", 0),
-        match.get("total", 0),
-    )
-PY
+  if ! response="$(curl -sf "${BASE_URL}/api/v1/metrics/queues")"; then
+    if [[ "$elapsed" -ge "$MAX_WAIT_SECONDS" ]]; then
+      echo "FAIL: Timed out after ${MAX_WAIT_SECONDS}s (endpoint unreachable: ${BASE_URL}/api/v1/metrics/queues)." >&2
+      exit 1
+    fi
+    echo "  [${elapsed}s] waiting for ${BASE_URL}/api/v1/metrics/queues ..."
+    sleep "$POLL_INTERVAL_SECONDS"
+    continue
+  fi
+
+  parsed="$(
+    printf '%s' "$response" | QUEUE_NAME="$QUEUE_NAME" python3 -c '
+import json, os, sys
+q = os.environ["QUEUE_NAME"]
+m = next((r for r in json.load(sys.stdin) if r.get("queueName") == q), {})
+print(*(m.get(k, 0) for k in ("pending", "running", "completed", "dead", "cancelled", "total")))
+'
   )"
   read -r pending running completed dead cancelled total <<< "$parsed"
 
-  now_ts="$(date +%s)"
-  elapsed="$((now_ts - start_ts))"
   echo "  [${elapsed}s] pending=${pending} running=${running} completed=${completed} dead=${dead} cancelled=${cancelled} total=${total}"
 
   if [[ "$pending" -eq 0 && "$running" -eq 0 && "$total" -ge "$EXPECTED_COUNT" ]]; then
@@ -64,9 +63,9 @@ fi
 echo "PASS: /api/v1/metrics/queues reports ${completed}/${EXPECTED_COUNT} COMPLETED (0 pending, 0 running, 0 dead, 0 cancelled)."
 
 # Optional DB-level exact-once verification when running via docker compose
-if command -v docker >/dev/null 2>&1 && docker compose ps --status running postgres >/dev/null 2>&1; then
+if command -v docker >/dev/null 2>&1 && [[ -f "$COMPOSE_FILE" ]] && [[ -n "$(docker compose -f "$COMPOSE_FILE" ps -q --status running postgres 2>/dev/null)" ]]; then
   dup_check="$(
-    docker compose exec -T postgres psql -At -U "${POSTGRES_USER:-jobforge}" -d "${POSTGRES_DB:-jobforge}" \
+    docker compose -f "$COMPOSE_FILE" exec -T postgres psql -At -U "${POSTGRES_USER:-jobforge}" -d "${POSTGRES_DB:-jobforge}" \
       -v q="$QUEUE_NAME" <<'SQL'
 SELECT COUNT(*), COUNT(DISTINCT l.job_id)
 FROM job_execution_logs l
@@ -76,13 +75,13 @@ SQL
   )"
   IFS='|' read -r total_logs distinct_jobs <<< "$dup_check"
   if [[ "$total_logs" -ne "$EXPECTED_COUNT" || "$distinct_jobs" -ne "$EXPECTED_COUNT" ]]; then
-    echo "FAIL: Execution log integrity check failed (total_logs=${total_logs}, distinct_jobs=${distinct_jobs}, expected=${EXPECTED_COUNT})." >&2
+    echo "FAIL: Execution log integrity check failed (total_logs=${total_logs}, distinct_jobs=${distinct_jobs}, expected=${EXPECTED_COUNT} — check for duplicates, retries, or timeouts)." >&2
     exit 1
   fi
   echo "PASS: PostgreSQL confirms ${total_logs} execution logs for ${distinct_jobs} distinct jobs (ZERO duplicates)."
 
   echo "Worker distribution:"
-  docker compose exec -T postgres psql -U "${POSTGRES_USER:-jobforge}" -d "${POSTGRES_DB:-jobforge}" \
+  docker compose -f "$COMPOSE_FILE" exec -T postgres psql -U "${POSTGRES_USER:-jobforge}" -d "${POSTGRES_DB:-jobforge}" \
     -v q="$QUEUE_NAME" <<'SQL'
 SELECT l.worker_id, COUNT(*) AS jobs_completed
 FROM job_execution_logs l
