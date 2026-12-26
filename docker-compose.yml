@@ -1,3 +1,30 @@
+x-app-env: &app-env
+  SERVER_PORT: 8081
+  SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-30s}
+  DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-jobforge}
+  DB_USERNAME: ${POSTGRES_USER:-jobforge}
+  DB_PASSWORD: ${POSTGRES_PASSWORD:-jobforge}
+  REDIS_HOST: redis
+  REDIS_PORT: 6379
+  REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+  JOBFORGE_WORKER_ENABLED: ${JOBFORGE_WORKER_ENABLED:-true}
+  JOBFORGE_WORKER_QUEUES: ${JOBFORGE_WORKER_QUEUES:-}
+  JOBFORGE_WORKER_THREADS: ${JOBFORGE_WORKER_THREADS:-4}
+  JOBFORGE_WORKER_BATCH_SIZE: ${JOBFORGE_WORKER_BATCH_SIZE:-10}
+  JOBFORGE_WORKER_POLL_INTERVAL_MS: ${JOBFORGE_WORKER_POLL_INTERVAL_MS:-1000}
+  JOBFORGE_WORKER_VISIBILITY_TIMEOUT_SECONDS: ${JOBFORGE_WORKER_VISIBILITY_TIMEOUT_SECONDS:-60}
+  JOBFORGE_WORKER_BASE_RETRY_DELAY_SECONDS: ${JOBFORGE_WORKER_BASE_RETRY_DELAY_SECONDS:-2}
+  JOBFORGE_WORKER_MAX_RETRY_JITTER_SECONDS: ${JOBFORGE_WORKER_MAX_RETRY_JITTER_SECONDS:-2}
+  JOBFORGE_WORKER_SHUTDOWN_AWAIT_SECONDS: ${JOBFORGE_WORKER_SHUTDOWN_AWAIT_SECONDS:-30}
+  JOBFORGE_WORKER_HEARTBEAT_INTERVAL_MS: ${JOBFORGE_WORKER_HEARTBEAT_INTERVAL_MS:-10000}
+  JOBFORGE_WORKER_HEARTBEAT_TTL_SECONDS: ${JOBFORGE_WORKER_HEARTBEAT_TTL_SECONDS:-30}
+  JOBFORGE_REAPER_ENABLED: ${JOBFORGE_REAPER_ENABLED:-true}
+  JOBFORGE_REAPER_INTERVAL_MS: ${JOBFORGE_REAPER_INTERVAL_MS:-15000}
+  JOBFORGE_REAPER_BATCH_SIZE: ${JOBFORGE_REAPER_BATCH_SIZE:-50}
+  JOBFORGE_SCHEDULER_ENABLED: ${JOBFORGE_SCHEDULER_ENABLED:-true}
+  JOBFORGE_SCHEDULER_INTERVAL_MS: ${JOBFORGE_SCHEDULER_INTERVAL_MS:-5000}
+  JOBFORGE_SCHEDULER_BATCH_SIZE: ${JOBFORGE_SCHEDULER_BATCH_SIZE:-20}
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -42,37 +69,23 @@ services:
       redis:
         condition: service_healthy
     environment:
-      SERVER_PORT: 8081
-      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-jobforge}
-      DB_USERNAME: ${POSTGRES_USER:-jobforge}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-jobforge}
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
-      # Leave empty so each scaled container auto-generates worker-<hostname>-<uuid8>
-      JOBFORGE_WORKER_ID: ${JOBFORGE_WORKER_ID:-}
-      JOBFORGE_WORKER_ENABLED: ${JOBFORGE_WORKER_ENABLED:-true}
-      JOBFORGE_WORKER_THREADS: ${JOBFORGE_WORKER_THREADS:-4}
-      JOBFORGE_WORKER_BATCH_SIZE: ${JOBFORGE_WORKER_BATCH_SIZE:-10}
-      JOBFORGE_WORKER_POLL_INTERVAL_MS: ${JOBFORGE_WORKER_POLL_INTERVAL_MS:-1000}
-      JOBFORGE_WORKER_VISIBILITY_TIMEOUT_SECONDS: ${JOBFORGE_WORKER_VISIBILITY_TIMEOUT_SECONDS:-60}
-      JOBFORGE_WORKER_BASE_RETRY_DELAY_SECONDS: ${JOBFORGE_WORKER_BASE_RETRY_DELAY_SECONDS:-2}
-      JOBFORGE_WORKER_MAX_RETRY_JITTER_SECONDS: ${JOBFORGE_WORKER_MAX_RETRY_JITTER_SECONDS:-2}
-      JOBFORGE_REAPER_ENABLED: ${JOBFORGE_REAPER_ENABLED:-true}
-      JOBFORGE_SCHEDULER_ENABLED: ${JOBFORGE_SCHEDULER_ENABLED:-true}
-    # Port range allows horizontal scaling with: docker compose up --scale app=3
+      <<: *app-env
+      # Always blank so scaled replicas auto-generate unique worker-<hostname>-<uuid8>
+      JOBFORGE_WORKER_ID: ""
+    # Port range allows horizontal scaling with: docker compose up --scale app=3 (up to 5)
     ports:
       - "8081-8085:8081"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/api/v1/metrics/queues > /dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/v3/api-docs > /dev/null || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 25s
-    stop_grace_period: 35s
+    # Must exceed web graceful shutdown (30s) + worker await (30s) + forced grace (5s)
+    stop_grace_period: 70s
     restart: unless-stopped
 
-  # Optional extra worker-only replicas (no host port binding):
+  # Optional extra worker replicas (no host port binding):
   # docker compose --profile worker up --scale worker=3
   worker:
     profiles: ["worker"]
@@ -85,20 +98,15 @@ services:
       redis:
         condition: service_healthy
     environment:
-      SERVER_PORT: 8081
-      DB_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-jobforge}
-      DB_USERNAME: ${POSTGRES_USER:-jobforge}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-jobforge}
-      REDIS_HOST: redis
-      REDIS_PORT: 6379
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      <<: *app-env
       JOBFORGE_WORKER_ID: ""
-      JOBFORGE_WORKER_ENABLED: "true"
-      JOBFORGE_WORKER_THREADS: ${JOBFORGE_WORKER_THREADS:-4}
-      JOBFORGE_WORKER_BATCH_SIZE: ${JOBFORGE_WORKER_BATCH_SIZE:-10}
-      JOBFORGE_REAPER_ENABLED: "true"
-      JOBFORGE_SCHEDULER_ENABLED: "true"
-    stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/v3/api-docs > /dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 25s
+    stop_grace_period: 70s
     restart: unless-stopped
 
 volumes:

@@ -15,8 +15,7 @@ WORKDIR /app
 
 RUN addgroup -S jobforge && adduser -S jobforge -G jobforge
 
-COPY --from=build /app/target/*.jar app.jar
-RUN chown jobforge:jobforge app.jar
+COPY --chown=jobforge:jobforge --from=build /app/target/jobforge-*.jar app.jar
 
 USER jobforge
 

@@ -11,7 +11,7 @@ Multiple competing worker nodes safely poll, claim, and execute immediate, delay
 - **Atomic Job Claiming (`FOR UPDATE SKIP LOCKED`):** Workers claim batches inside a short PostgreSQL CTE transaction ordered by `priority ASC, scheduled_at ASC`, backed by a partial index (`idx_jobs_poll`) for low-contention concurrent polling.
 - **ABA-Safe Ownership Fencing:** Completion, retry, release, and DLQ transitions check `WHERE id = :jobId AND status = 'RUNNING' AND locked_by = :workerId AND attempt_count = :expectedAttemptCount`, preventing stalled threads from overwriting a reclaimed attempt—even if the same `workerId` re-claims the job.
 - **Crash Recovery (Visibility Timeout Reaper):** A background reaper runs every 15 seconds using `FOR UPDATE SKIP LOCKED` to recover `RUNNING` jobs whose `visibility_timeout_at` has expired, recording a `TIMED_OUT` audit log and either re-queuing (`PENDING`) or moving exhausted jobs to `DEAD`.
-- **Retries, Exponential Backoff & Jitter + DLQ:** Failed attempts are rescheduled with `min(2^attemptCount * baseDelay + randomJitter, 3600s)`. Exhausted retries (or non-retryable failures such as `UnsupportedJobTypeException`) route straight to `DEAD` for inspection and single or bulk manual retry.
+- **Retries, Exponential Backoff & Jitter + DLQ:** Failed attempts are rescheduled with `min(2^min(attemptCount, 10) * baseDelay + randomJitter, 3600s)`. Exhausted retries (or non-retryable failures such as `UnsupportedJobTypeException`) route straight to `DEAD` for inspection and single or bulk manual retry.
 - **Idempotency Keys:** Unique partial index on `(queue_name, idempotency_key) WHERE idempotency_key IS NOT NULL` paired with `INSERT ... ON CONFLICT DO NOTHING` ensures concurrent duplicate submissions create exactly one row (`201 Created` for the winner, `200 OK` with the existing record for duplicates).
 - **Distributed Cron Deduplication:** Recurring 5-field UNIX cron schedules (`cron-utils`) are locked via `FOR UPDATE SKIP LOCKED` and advance `next_run_at` atomically in the same transaction that enqueues the job.
 - **Redis TTL Heartbeats & Observability:** Each worker node publishes a 30-second TTL heartbeat every 10 seconds to Redis (`jobforge:worker:<id>`). Active nodes are discovered via non-blocking `SCAN` (`GET /api/v1/metrics/workers`).
@@ -25,28 +25,28 @@ Multiple competing worker nodes safely poll, claim, and execute immediate, delay
 ```mermaid
 flowchart LR
     Client["API Client / Producer"]
-    Swagger["Swagger UI\n(/swagger-ui.html)"]
+    Swagger["Swagger UI<br/>(/swagger-ui.html)"]
 
     subgraph Cluster["JobForge Node(s) (Scale with --scale app=N)"]
-        API["REST API Controllers\n(Jobs, DLQ, Schedules, Metrics)"]
-        Engine["WorkerEngine\n(Bounded ExecutorService + Round-Robin Queues)"]
-        Reaper["VisibilityTimeoutReaper\n(Every 15s)"]
-        Cron["CronSchedulerService\n(cron-utils, Every 5s)"]
-        HB["WorkerHeartbeatService\n(10s interval, 30s TTL)"]
+        API["REST API Controllers<br/>(Jobs, DLQ, Schedules, Metrics)"]
+        Engine["WorkerEngine<br/>(Bounded ExecutorService + Round-Robin Queues)"]
+        Reaper["VisibilityTimeoutReaper<br/>(Every 15s)"]
+        Cron["CronSchedulerService<br/>(cron-utils, Every 5s)"]
+        HB["WorkerHeartbeatService<br/>(10s interval, 30s TTL)"]
     end
 
-    PG[("PostgreSQL 16\njobs, job_execution_logs,\ncron_schedules")]
-    Redis[("Redis 7\nWorker Heartbeats (TTL)")]
+    PG[("PostgreSQL 16<br/>jobs, job_execution_logs,<br/>cron_schedules")]
+    Redis[("Redis 7<br/>Worker Heartbeats (TTL)")]
 
     Client --> API
     Swagger --> API
     API -->|"Enqueue / Idempotent Insert / DLQ / Schedules"| PG
     API -->|"Read Queue Depths"| PG
     API -->|"SCAN Active Workers"| Redis
-    Engine -->|"1. Claim (SKIP LOCKED)\n2. Execute outside TX\n3. Fenced Update + Audit Log"| PG
-    Reaper -->|"Recover expired RUNNING jobs\n(SKIP LOCKED)"| PG
-    Cron -->|"Lock due schedules (SKIP LOCKED)\n& enqueue job atomically"| PG
-    HB -->|"SETEX 30s"| Redis
+    Engine -->|"1. Claim (SKIP LOCKED)<br/>2. Execute outside TX<br/>3. Fenced Update + Audit Log"| PG
+    Reaper -->|"Recover expired RUNNING jobs<br/>(SKIP LOCKED)"| PG
+    Cron -->|"Lock due schedules (SKIP LOCKED)<br/>& enqueue job atomically"| PG
+    HB -->|"SET with 30s TTL"| Redis
 ```
 
 ---
@@ -114,7 +114,7 @@ RETURNING j.*;
 | **Fencing Predicate** | `status = 'RUNNING' AND locked_by = :workerId AND attempt_count = :expectedAttemptCount` | Eliminates the ABA overwrite bug when a stalled worker finishes after the reaper requeues and the same node re-claims the row, without adding extra schema columns. |
 | **Redis Role** | Ephemeral heartbeats with TTL (30s) | Redis handles automatic expiration of dead nodes cleanly via TTL and non-blocking `SCAN`. If Redis is temporarily unavailable, job claiming and execution keep working normally via PostgreSQL. |
 | **Execution Log Ordering** | `executed_at ASC, attempt_number ASC` | Preserves chronological attempt history across manual DLQ retries where `attempt_count` resets to `0`. |
-| **Graceful Shutdown** | `exec` JVM entrypoint + `ReentrantReadWriteLock` + 35s Docker grace period | Lets in-flight jobs finish, immediately releases unstarted claims back to `PENDING`, and removes the Redis heartbeat only after draining completes. |
+| **Graceful Shutdown** | `exec` JVM entrypoint + `ReentrantReadWriteLock` + 70s Docker grace period | Lets web requests and in-flight jobs finish (`30s + 30s + 5s`), immediately releases unstarted claims back to `PENDING`, and removes the Redis heartbeat only after draining completes. |
 
 ---
 
