@@ -107,7 +107,7 @@ public class JobService {
     public JobDetailResponse getJobDetail(UUID jobId) {
         Job job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Job not found: " + jobId));
-        List<JobExecutionLog> logs = executionLogRepository.findByJobIdOrderByAttemptNumberAscExecutedAtAsc(jobId);
+        List<JobExecutionLog> logs = executionLogRepository.findByJobIdOrderByExecutedAtAscAttemptNumberAsc(jobId);
         return JobDetailResponse.from(job, logs);
     }
 

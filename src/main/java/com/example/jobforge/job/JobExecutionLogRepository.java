@@ -7,5 +7,5 @@ import java.util.UUID;
 
 public interface JobExecutionLogRepository extends JpaRepository<JobExecutionLog, UUID> {
 
-    List<JobExecutionLog> findByJobIdOrderByAttemptNumberAscExecutedAtAsc(UUID jobId);
+    List<JobExecutionLog> findByJobIdOrderByExecutedAtAscAttemptNumberAsc(UUID jobId);
 }
