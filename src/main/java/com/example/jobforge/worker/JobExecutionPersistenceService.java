@@ -20,6 +20,7 @@ import java.util.concurrent.ThreadLocalRandom;
 public class JobExecutionPersistenceService {
 
     private static final int MAX_EXPONENT = 10;
+    private static final long MAX_RETRY_DELAY_SECONDS = 3600L;
     private static final Logger log = LoggerFactory.getLogger(JobExecutionPersistenceService.class);
 
     private final JobRepository jobRepository;
@@ -36,7 +37,7 @@ public class JobExecutionPersistenceService {
         this.properties = properties;
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
     public List<String> findDueQueueNames() {
         return jobRepository.findDueQueueNames();
     }
@@ -55,19 +56,28 @@ public class JobExecutionPersistenceService {
     }
 
     @Transactional
-    public boolean recordSuccess(Job job, String workerId, int attemptNumber, long durationMs) {
+    public boolean releaseClaimedJob(UUID jobId, String workerId, int expectedAttemptCount) {
+        int updated = jobRepository.releaseClaimedJob(jobId, workerId, expectedAttemptCount);
+        if (updated == 1) {
+            log.info("Released unstarted job={} back to PENDING (workerId={})", jobId, workerId);
+        }
+        return updated == 1;
+    }
+
+    @Transactional
+    public boolean recordSuccess(Job job, String workerId, int expectedAttemptCount, long durationMs) {
         Instant now = Instant.now();
-        int updated = jobRepository.markCompleted(job.getId(), workerId, now);
+        int updated = jobRepository.markCompleted(job.getId(), workerId, expectedAttemptCount, now);
         if (updated == 0) {
-            log.warn("Skipped marking job={} COMPLETED because lock ownership changed (workerId={})",
-                    job.getId(), workerId);
+            log.warn("Skipped marking job={} COMPLETED because lock ownership changed (workerId={}, attempt={})",
+                    job.getId(), workerId, expectedAttemptCount);
             return false;
         }
         Job jobRef = jobRepository.getReferenceById(job.getId());
         executionLogRepository.save(new JobExecutionLog(
                 UUID.randomUUID(),
                 jobRef,
-                attemptNumber,
+                expectedAttemptCount + 1,
                 workerId,
                 JobExecutionStatus.SUCCESS,
                 Math.max(0L, durationMs),
@@ -78,21 +88,29 @@ public class JobExecutionPersistenceService {
     }
 
     @Transactional
-    public boolean recordFailure(Job job, String workerId, int attemptCount, long durationMs, String errorMessage) {
+    public boolean recordFailure(
+            Job job,
+            String workerId,
+            int attemptCount,
+            long durationMs,
+            String errorMessage,
+            boolean retryable
+    ) {
         Instant now = Instant.now();
         int attemptNumber = attemptCount + 1;
-        boolean exhausted = attemptCount >= job.getMaxRetries();
+        boolean moveToDead = !retryable || attemptCount >= job.getMaxRetries();
 
         int updated;
-        if (exhausted) {
-            updated = jobRepository.markDead(job.getId(), workerId, now, errorMessage);
+        if (moveToDead) {
+            updated = jobRepository.markDead(job.getId(), workerId, attemptCount, now, errorMessage);
         } else {
+            long backoffSeconds = calculateBackoffDelaySeconds(attemptCount);
             int nextAttemptCount = attemptCount + 1;
-            long backoffSeconds = calculateBackoffDelaySeconds(nextAttemptCount);
             Instant nextScheduledAt = now.plusSeconds(backoffSeconds);
             updated = jobRepository.markFailedForRetry(
                     job.getId(),
                     workerId,
+                    attemptCount,
                     nextAttemptCount,
                     nextScheduledAt,
                     errorMessage
@@ -105,14 +123,14 @@ public class JobExecutionPersistenceService {
         }
 
         if (updated == 0) {
-            log.warn("Skipped recording failure for job={} because lock ownership changed (workerId={})",
-                    job.getId(), workerId);
+            log.warn("Skipped recording failure for job={} because lock ownership changed (workerId={}, attempt={})",
+                    job.getId(), workerId, attemptCount);
             return false;
         }
 
-        if (exhausted) {
-            log.error("Job exhausted retries and moved to DLQ (DEAD): job={} queue={} attemptCount={} maxRetries={}",
-                    job.getId(), job.getQueueName(), attemptCount, job.getMaxRetries());
+        if (moveToDead) {
+            log.error("Job moved to DLQ (DEAD): job={} queue={} attemptCount={} maxRetries={} retryable={}",
+                    job.getId(), job.getQueueName(), attemptCount, job.getMaxRetries(), retryable);
         }
 
         Job jobRef = jobRepository.getReferenceById(job.getId());
@@ -129,12 +147,23 @@ public class JobExecutionPersistenceService {
         return true;
     }
 
+    /**
+     * Computes exponential backoff delay: min(2^attemptCount * baseDelaySeconds + jitter, MAX_RETRY_DELAY_SECONDS).
+     */
     public long calculateBackoffDelaySeconds(int attemptCount) {
-        long baseDelay = properties.worker().baseRetryDelaySeconds();
-        long maxJitter = properties.worker().maxRetryJitterSeconds();
+        long baseDelay = Math.min(properties.worker().baseRetryDelaySeconds(), MAX_RETRY_DELAY_SECONDS);
+        long maxJitter = Math.min(properties.worker().maxRetryJitterSeconds(), MAX_RETRY_DELAY_SECONDS);
         int exponent = Math.min(Math.max(attemptCount, 0), MAX_EXPONENT);
-        long exponentialDelay = (1L << exponent) * baseDelay;
+
+        long factor = 1L << exponent;
+        long exponentialDelay;
+        if (baseDelay > 0 && factor > MAX_RETRY_DELAY_SECONDS / baseDelay) {
+            exponentialDelay = MAX_RETRY_DELAY_SECONDS;
+        } else {
+            exponentialDelay = factor * baseDelay;
+        }
+
         long jitter = maxJitter > 0 ? ThreadLocalRandom.current().nextLong(maxJitter + 1) : 0L;
-        return exponentialDelay + jitter;
+        return Math.min(exponentialDelay + jitter, MAX_RETRY_DELAY_SECONDS);
     }
 }

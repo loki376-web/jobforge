@@ -4,7 +4,6 @@ import com.example.jobforge.common.JobForgeProperties;
 import com.example.jobforge.worker.WorkerNodeState;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -25,6 +24,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @Service
 public class WorkerHeartbeatService {
@@ -36,6 +36,7 @@ public class WorkerHeartbeatService {
     private final ObjectMapper objectMapper;
     private final WorkerNodeState nodeState;
     private final JobForgeProperties properties;
+    private final AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
     public WorkerHeartbeatService(
             StringRedisTemplate redisTemplate,
@@ -54,9 +55,12 @@ public class WorkerHeartbeatService {
         publishHeartbeat();
     }
 
-    @Scheduled(fixedRateString = "${jobforge.worker.heartbeat-interval-ms:10000}")
+    @Scheduled(
+            initialDelayString = "${jobforge.worker.heartbeat-interval-ms:10000}",
+            fixedRateString = "${jobforge.worker.heartbeat-interval-ms:10000}"
+    )
     public void publishHeartbeat() {
-        if (!properties.worker().enabled()) {
+        if (!properties.worker().enabled() || shuttingDown.get()) {
             return;
         }
         String key = KEY_PREFIX + nodeState.getWorkerId();
@@ -95,6 +99,10 @@ public class WorkerHeartbeatService {
                     continue;
                 }
                 Long ttl = redisTemplate.getExpire(key, TimeUnit.SECONDS);
+                if (ttl != null && ttl == -2L) {
+                    // Expired between GET and TTL lookup.
+                    continue;
+                }
                 long ttlSeconds = (ttl != null && ttl > 0) ? ttl : 0L;
                 try {
                     HeartbeatPayload payload = objectMapper.readValue(json, HeartbeatPayload.class);
@@ -118,9 +126,12 @@ public class WorkerHeartbeatService {
         }
     }
 
-    @PreDestroy
-    public void deregisterHeartbeat() {
-        if (!properties.worker().enabled()) {
+    /**
+     * Stops further heartbeat publications and deletes this node's Redis heartbeat key.
+     * Invoked by {@code WorkerEngine.shutdown()} only after in-flight jobs finish draining.
+     */
+    public void stopAndDeregister() {
+        if (!shuttingDown.compareAndSet(false, true) || !properties.worker().enabled()) {
             return;
         }
         String key = KEY_PREFIX + nodeState.getWorkerId();

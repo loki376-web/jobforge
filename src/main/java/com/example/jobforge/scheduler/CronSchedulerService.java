@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -44,19 +45,22 @@ public class CronSchedulerService {
     private final JobHandlerRegistry handlerRegistry;
     private final ObjectMapper objectMapper;
     private final JobForgeProperties properties;
+    private final TransactionTemplate transactionTemplate;
 
     public CronSchedulerService(
             CronScheduleRepository scheduleRepository,
             JobRepository jobRepository,
             JobHandlerRegistry handlerRegistry,
             ObjectMapper objectMapper,
-            JobForgeProperties properties
+            JobForgeProperties properties,
+            TransactionTemplate transactionTemplate
     ) {
         this.scheduleRepository = scheduleRepository;
         this.jobRepository = jobRepository;
         this.handlerRegistry = handlerRegistry;
         this.objectMapper = objectMapper;
         this.properties = properties;
+        this.transactionTemplate = transactionTemplate;
     }
 
     @Transactional
@@ -104,7 +108,8 @@ public class CronSchedulerService {
 
     @Transactional
     public ScheduleResponse toggleSchedule(UUID id) {
-        CronSchedule schedule = scheduleRepository.findById(id)
+        // Lock the row with FOR UPDATE to prevent lost updates against triggerDueSchedulesNow().
+        CronSchedule schedule = scheduleRepository.findByIdForUpdate(id)
                 .orElseThrow(() -> new ResourceNotFoundException("Cron schedule not found: " + id));
         boolean nextActive = !schedule.isActive();
         schedule.setActive(nextActive);
@@ -118,7 +123,6 @@ public class CronSchedulerService {
     }
 
     @Scheduled(fixedDelayString = "${jobforge.scheduler.interval-ms:5000}")
-    @Transactional
     public int triggerDueSchedules() {
         if (!properties.scheduler().enabled()) {
             return 0;
@@ -126,47 +130,51 @@ public class CronSchedulerService {
         return triggerDueSchedulesNow();
     }
 
-    @Transactional
     public int triggerDueSchedulesNow() {
-        List<CronSchedule> dueSchedules = scheduleRepository.lockDueSchedules(properties.scheduler().batchSize());
-        if (dueSchedules.isEmpty()) {
-            return 0;
-        }
-
-        Instant now = Instant.now();
-        int triggered = 0;
-
-        for (CronSchedule schedule : dueSchedules) {
-            try {
-                Cron cron = parseAndValidate(schedule.getCronExpression());
-                Instant nextRunAt = computeNextExecution(cron, now);
-
-                Job job = new Job(
-                        UUID.randomUUID(),
-                        schedule.getQueueName(),
-                        schedule.getJobType(),
-                        schedule.getPayload(),
-                        null,
-                        JobStatus.PENDING,
-                        DEFAULT_PRIORITY,
-                        0,
-                        DEFAULT_MAX_RETRIES,
-                        now,
-                        now
-                );
-                jobRepository.save(job);
-                schedule.markTriggered(now, nextRunAt);
-                triggered++;
-
-                log.info("Triggered cron schedule name='{}' -> enqueued job={} nextRunAt={}",
-                        schedule.getName(), job.getId(), nextRunAt);
-            } catch (InvalidCronExpressionException ex) {
-                log.error("Deactivating cron schedule name='{}' due to invalid expression '{}': {}",
-                        schedule.getName(), schedule.getCronExpression(), ex.getMessage());
-                schedule.setActive(false);
+        Integer count = transactionTemplate.execute(status -> {
+            List<CronSchedule> dueSchedules = scheduleRepository.lockDueSchedules(properties.scheduler().batchSize());
+            if (dueSchedules.isEmpty()) {
+                return 0;
             }
-        }
-        return triggered;
+
+            Instant now = Instant.now();
+            int triggered = 0;
+
+            for (CronSchedule schedule : dueSchedules) {
+                try {
+                    Cron cron = parseAndValidate(schedule.getCronExpression());
+                    // Guard against slight JVM-vs-DB clock lag double-firing the same slot.
+                    Instant referenceTime = now.isBefore(schedule.getNextRunAt()) ? schedule.getNextRunAt() : now;
+                    Instant nextRunAt = computeNextExecution(cron, referenceTime);
+
+                    Job job = new Job(
+                            UUID.randomUUID(),
+                            schedule.getQueueName(),
+                            schedule.getJobType(),
+                            schedule.getPayload(),
+                            null,
+                            JobStatus.PENDING,
+                            DEFAULT_PRIORITY,
+                            0,
+                            DEFAULT_MAX_RETRIES,
+                            now,
+                            now
+                    );
+                    jobRepository.save(job);
+                    schedule.markTriggered(now, nextRunAt);
+                    triggered++;
+
+                    log.info("Triggered cron schedule name='{}' -> enqueued job={} nextRunAt={}",
+                            schedule.getName(), job.getId(), nextRunAt);
+                } catch (InvalidCronExpressionException ex) {
+                    log.error("Deactivating cron schedule name='{}' due to invalid expression '{}': {}",
+                            schedule.getName(), schedule.getCronExpression(), ex.getMessage());
+                    schedule.setActive(false);
+                }
+            }
+            return triggered;
+        });
+        return count != null ? count : 0;
     }
 
     private Cron parseAndValidate(String expression) {

@@ -68,10 +68,12 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
             WHERE id = :jobId
               AND status = 'RUNNING'
               AND locked_by = :workerId
+              AND attempt_count = :expectedAttemptCount
             """, nativeQuery = true)
     int markCompleted(
             @Param("jobId") UUID jobId,
             @Param("workerId") String workerId,
+            @Param("expectedAttemptCount") int expectedAttemptCount,
             @Param("completedAt") Instant completedAt
     );
 
@@ -87,10 +89,12 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
             WHERE id = :jobId
               AND status = 'RUNNING'
               AND locked_by = :workerId
+              AND attempt_count = :expectedAttemptCount
             """, nativeQuery = true)
     int markFailedForRetry(
             @Param("jobId") UUID jobId,
             @Param("workerId") String workerId,
+            @Param("expectedAttemptCount") int expectedAttemptCount,
             @Param("nextAttemptCount") int nextAttemptCount,
             @Param("nextScheduledAt") Instant nextScheduledAt,
             @Param("lastError") String lastError
@@ -107,12 +111,31 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
             WHERE id = :jobId
               AND status = 'RUNNING'
               AND locked_by = :workerId
+              AND attempt_count = :expectedAttemptCount
             """, nativeQuery = true)
     int markDead(
             @Param("jobId") UUID jobId,
             @Param("workerId") String workerId,
+            @Param("expectedAttemptCount") int expectedAttemptCount,
             @Param("completedAt") Instant completedAt,
             @Param("lastError") String lastError
+    );
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+            UPDATE jobs
+            SET status = 'PENDING',
+                visibility_timeout_at = NULL,
+                locked_by = NULL
+            WHERE id = :jobId
+              AND status = 'RUNNING'
+              AND locked_by = :workerId
+              AND attempt_count = :expectedAttemptCount
+            """, nativeQuery = true)
+    int releaseClaimedJob(
+            @Param("jobId") UUID jobId,
+            @Param("workerId") String workerId,
+            @Param("expectedAttemptCount") int expectedAttemptCount
     );
 
     @Query(value = """
