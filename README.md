@@ -6,6 +6,12 @@ Multiple competing worker nodes safely poll, claim, and execute immediate, delay
 
 ---
 
+## Live Demo
+
+![JobForge terminal demo showing 3-worker Docker Compose cluster, curl job execution, active Redis heartbeats, and ./mvnw test passing](docs/assets/terminal-demo.png)
+
+---
+
 ## Key Engineering Highlights
 
 - **Atomic Job Claiming (`FOR UPDATE SKIP LOCKED`):** Workers claim batches inside a short PostgreSQL CTE transaction ordered by `priority ASC, scheduled_at ASC`, backed by a partial index (`idx_jobs_poll`) for low-contention concurrent polling.

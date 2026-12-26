@@ -55,7 +55,9 @@ public class JobService {
         int maxRetries = request.maxRetries() != null ? request.maxRetries() : DEFAULT_MAX_RETRIES;
         long delaySeconds = request.delaySeconds() != null ? request.delaySeconds() : 0L;
 
-        Instant now = Instant.now();
+        // Use PostgreSQL's clock so immediate jobs are never delayed past claimBatch's NOW()
+        // due to host/container clock skew.
+        Instant now = jobRepository.currentDbTime();
         Instant scheduledAt = now.plusSeconds(delaySeconds);
         UUID id = UUID.randomUUID();
 

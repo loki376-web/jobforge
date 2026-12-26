@@ -149,6 +149,9 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
             """, nativeQuery = true)
     List<Job> lockExpiredRunningJobs(@Param("batchSize") int batchSize);
 
+    @Query(value = "SELECT NOW()", nativeQuery = true)
+    Instant currentDbTime();
+
     @Query(value = """
             SELECT queue_name, status, COUNT(*)
             FROM jobs
