@@ -86,6 +86,26 @@ public class GlobalExceptionHandler {
         return problem;
     }
 
+    @ExceptionHandler(InvalidCronExpressionException.class)
+    public ProblemDetail handleInvalidCron(InvalidCronExpressionException ex) {
+        return problem(
+                HttpStatus.BAD_REQUEST,
+                "urn:jobforge:error:invalid-cron-expression",
+                "Invalid Cron Expression",
+                ex.getMessage()
+        );
+    }
+
+    @ExceptionHandler(DuplicateResourceException.class)
+    public ProblemDetail handleDuplicateResource(DuplicateResourceException ex) {
+        return problem(
+                HttpStatus.CONFLICT,
+                "urn:jobforge:error:duplicate-resource",
+                "Duplicate Resource",
+                ex.getMessage()
+        );
+    }
+
     @ExceptionHandler(ResourceNotFoundException.class)
     public ProblemDetail handleNotFound(ResourceNotFoundException ex) {
         return problem(

@@ -9,6 +9,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -19,6 +20,119 @@ public interface JobRepository extends JpaRepository<Job, UUID>, JpaSpecificatio
     Page<Job> findByStatus(JobStatus status, Pageable pageable);
 
     Page<Job> findByStatusAndQueueName(JobStatus status, String queueName, Pageable pageable);
+
+    @Query(value = """
+            SELECT DISTINCT queue_name
+            FROM jobs
+            WHERE status = 'PENDING'
+              AND scheduled_at <= NOW()
+            ORDER BY queue_name ASC
+            """, nativeQuery = true)
+    List<String> findDueQueueNames();
+
+    @Query(value = """
+            WITH claimed AS (
+                SELECT id
+                FROM jobs
+                WHERE queue_name = :queue
+                  AND status = 'PENDING'
+                  AND scheduled_at <= NOW()
+                ORDER BY priority ASC, scheduled_at ASC
+                LIMIT :batchSize
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE jobs j
+            SET status = 'RUNNING',
+                locked_by = :workerId,
+                started_at = NOW(),
+                visibility_timeout_at = NOW() + make_interval(secs => CAST(:visibilityTimeoutSeconds AS double precision))
+            FROM claimed c
+            WHERE j.id = c.id
+            RETURNING j.*
+            """, nativeQuery = true)
+    List<Job> claimBatch(
+            @Param("queue") String queue,
+            @Param("batchSize") int batchSize,
+            @Param("workerId") String workerId,
+            @Param("visibilityTimeoutSeconds") double visibilityTimeoutSeconds
+    );
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+            UPDATE jobs
+            SET status = 'COMPLETED',
+                completed_at = :completedAt,
+                visibility_timeout_at = NULL,
+                locked_by = NULL,
+                last_error = NULL
+            WHERE id = :jobId
+              AND status = 'RUNNING'
+              AND locked_by = :workerId
+            """, nativeQuery = true)
+    int markCompleted(
+            @Param("jobId") UUID jobId,
+            @Param("workerId") String workerId,
+            @Param("completedAt") Instant completedAt
+    );
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+            UPDATE jobs
+            SET status = 'PENDING',
+                attempt_count = :nextAttemptCount,
+                scheduled_at = :nextScheduledAt,
+                visibility_timeout_at = NULL,
+                locked_by = NULL,
+                last_error = :lastError
+            WHERE id = :jobId
+              AND status = 'RUNNING'
+              AND locked_by = :workerId
+            """, nativeQuery = true)
+    int markFailedForRetry(
+            @Param("jobId") UUID jobId,
+            @Param("workerId") String workerId,
+            @Param("nextAttemptCount") int nextAttemptCount,
+            @Param("nextScheduledAt") Instant nextScheduledAt,
+            @Param("lastError") String lastError
+    );
+
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query(value = """
+            UPDATE jobs
+            SET status = 'DEAD',
+                completed_at = :completedAt,
+                visibility_timeout_at = NULL,
+                locked_by = NULL,
+                last_error = :lastError
+            WHERE id = :jobId
+              AND status = 'RUNNING'
+              AND locked_by = :workerId
+            """, nativeQuery = true)
+    int markDead(
+            @Param("jobId") UUID jobId,
+            @Param("workerId") String workerId,
+            @Param("completedAt") Instant completedAt,
+            @Param("lastError") String lastError
+    );
+
+    @Query(value = """
+            SELECT *
+            FROM jobs
+            WHERE status = 'RUNNING'
+              AND visibility_timeout_at < NOW()
+            ORDER BY visibility_timeout_at ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    List<Job> lockExpiredRunningJobs(@Param("batchSize") int batchSize);
+
+    @Query(value = """
+            SELECT queue_name, status, COUNT(*)
+            FROM jobs
+            GROUP BY queue_name, status
+            ORDER BY queue_name ASC
+            """, nativeQuery = true)
+    List<Object[]> countGroupedByQueueAndStatus();
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = """

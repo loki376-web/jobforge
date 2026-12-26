@@ -7,6 +7,10 @@ spring:
     name: jobforge
   lifecycle:
     timeout-per-shutdown-phase: ${SHUTDOWN_TIMEOUT:30s}
+  task:
+    scheduling:
+      pool:
+        size: 4
 
   datasource:
     url: ${DB_URL:jdbc:postgresql://localhost:5433/jobforge}
@@ -38,3 +42,26 @@ springdoc:
     path: /v3/api-docs
   swagger-ui:
     path: /swagger-ui.html
+
+jobforge:
+  worker:
+    enabled: ${JOBFORGE_WORKER_ENABLED:true}
+    id: ${JOBFORGE_WORKER_ID:}
+    queues: ${JOBFORGE_WORKER_QUEUES:}
+    threads: ${JOBFORGE_WORKER_THREADS:4}
+    batch-size: ${JOBFORGE_WORKER_BATCH_SIZE:10}
+    poll-interval-ms: ${JOBFORGE_WORKER_POLL_INTERVAL_MS:1000}
+    visibility-timeout-seconds: ${JOBFORGE_WORKER_VISIBILITY_TIMEOUT_SECONDS:60}
+    base-retry-delay-seconds: ${JOBFORGE_WORKER_BASE_RETRY_DELAY_SECONDS:2}
+    max-retry-jitter-seconds: ${JOBFORGE_WORKER_MAX_RETRY_JITTER_SECONDS:2}
+    shutdown-await-seconds: ${JOBFORGE_WORKER_SHUTDOWN_AWAIT_SECONDS:30}
+    heartbeat-interval-ms: ${JOBFORGE_WORKER_HEARTBEAT_INTERVAL_MS:10000}
+    heartbeat-ttl-seconds: ${JOBFORGE_WORKER_HEARTBEAT_TTL_SECONDS:30}
+  reaper:
+    enabled: ${JOBFORGE_REAPER_ENABLED:true}
+    interval-ms: ${JOBFORGE_REAPER_INTERVAL_MS:15000}
+    batch-size: ${JOBFORGE_REAPER_BATCH_SIZE:50}
+  scheduler:
+    enabled: ${JOBFORGE_SCHEDULER_ENABLED:true}
+    interval-ms: ${JOBFORGE_SCHEDULER_INTERVAL_MS:5000}
+    batch-size: ${JOBFORGE_SCHEDULER_BATCH_SIZE:20}

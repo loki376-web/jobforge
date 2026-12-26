@@ -160,4 +160,21 @@ public class Job {
     public Instant getCreatedAt() {
         return createdAt;
     }
+
+    public void requeueAfterTimeout(Instant scheduledAt, String errorMessage) {
+        this.status = JobStatus.PENDING;
+        this.attemptCount = this.attemptCount + 1;
+        this.scheduledAt = scheduledAt;
+        this.visibilityTimeoutAt = null;
+        this.lockedBy = null;
+        this.lastError = errorMessage;
+    }
+
+    public void markDeadAfterTimeout(Instant completedAt, String errorMessage) {
+        this.status = JobStatus.DEAD;
+        this.completedAt = completedAt;
+        this.visibilityTimeoutAt = null;
+        this.lockedBy = null;
+        this.lastError = errorMessage;
+    }
 }
